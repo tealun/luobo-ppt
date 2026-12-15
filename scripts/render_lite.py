@@ -24,7 +24,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import (load_json, load_style, wrap_lines, get_font, hex_to_rgb, mix, CANVAS_W, CANVAS_H,  # noqa: E402
+from common import (page_style, load_json, load_style, wrap_lines, get_font, hex_to_rgb, mix, CANVAS_W, CANVAS_H,  # noqa: E402
                     LINE_PITCH)
 
 SS = 2  # supersampling: draw at 2x, shrink at the end for smooth edges
@@ -72,6 +72,8 @@ class Painter:
         self.work = Path(work)
         self.px = dpi * SS  # pixels per inch on the working canvas
         self.W, self.H = round(CANVAS_W * self.px), round(CANVAS_H * self.px)
+        tj = self.work / "template.json"
+        self.tpl = load_json(tj) if (style.data.get("template") and tj.exists()) else None
 
     # ---------------------------------------------------------- helpers
     def P(self, v):
@@ -435,7 +437,35 @@ class Painter:
 
     # ---------------------------------------------------------- slide
     def slide(self, sd):
+        tp = sd.get("template")
+        if tp:
+            return self.template_slide(sd, tp)
         im = Image.new("RGBA", (self.W, self.H), self.rgba("bg_bottom"))
+        self.draw(im, sd)
+        return im.convert("RGB").resize((self.W // SS, self.H // SS), Image.LANCZOS)
+
+    def template_slide(self, sd, tp):
+        """A company template page: the template's own layout picture (when template_kit could
+        render one) or its page colour underneath, the content scaled into the free area on top."""
+        base_s = self.S
+        self.S = page_style(sd, base_s)
+        W, H = self.tpl["size"] if self.tpl else (CANVAS_W, CANVAS_H)
+        tw, th = round(W * self.px), round(H * self.px)
+        lay = (self.tpl or {}).get("layouts", {}).get(str(tp.get("layout_index")), {})
+        prev = lay.get("preview")
+        if prev and Path(prev).exists():
+            page = Image.open(prev).convert("RGBA").resize((tw, th), Image.LANCZOS)
+        else:
+            page = Image.new("RGBA", (tw, th), self.rgba("bg_bottom"))
+        im = Image.new("RGBA", (self.W, self.H), (0, 0, 0, 0))
+        self.draw(im, sd)
+        k, ox, oy = tp["frame"]
+        im = im.resize((max(1, round(self.W * k)), max(1, round(self.H * k))), Image.LANCZOS)
+        page.alpha_composite(im, (round(ox * self.px), round(oy * self.px)))
+        self.S = base_s
+        return page.convert("RGB").resize((tw // SS, th // SS), Image.LANCZOS)
+
+    def draw(self, im, sd):
         for e in sd["elements"]:
             t = e["t"]
             try:
@@ -457,7 +487,6 @@ class Painter:
                     self.chart(im, e)
             except Exception as ex:  # one odd element should not cost the whole preview
                 print(f"  slide {sd['n']}: skipped {t} ({ex})")
-        return im.convert("RGB").resize((self.W // SS, self.H // SS), Image.LANCZOS)
 
 
 def main():
@@ -465,14 +494,19 @@ def main():
     ap.add_argument("work")
     ap.add_argument("--dpi", type=int, default=80)
     ap.add_argument("--cols", type=int, default=3)
+    ap.add_argument("--pages", help="draw only these pages (e.g. 3,7) and keep the other previews; no contact sheet")
     a = ap.parse_args()
     work = Path(a.work).resolve()
     dump = load_json(work / "out" / "layout_dump.json")
     style = load_style(work / "style.json")
     out = work / "out" / "png"
     out.mkdir(parents=True, exist_ok=True)
+    total = len(dump["slides"])
+    only = {int(x) for x in a.pages.split(",") if x.strip()} if a.pages else None
     for f in out.glob("slide-*.png"):
-        f.unlink()
+        n = int(f.stem.split("-")[1]) if f.stem.split("-")[1].isdigit() else 0
+        if only is None or n in only or n > total:  # pages past the end belong to a longer old deck
+            f.unlink()
     # pictures in the dump are relative to the work dir
     cwd = os.getcwd()
     os.chdir(work)
@@ -480,12 +514,17 @@ def main():
         p = Painter(style, work, a.dpi)
         files = []
         for i, sd in enumerate(dump["slides"], 1):
+            if only is not None and i not in only:
+                continue
             f = out / f"slide-{i:02d}.png"
             p.slide(sd).save(f)
             files.append(f)
             print(f)
     finally:
         os.chdir(cwd)
+    if only is not None:
+        print("NOTE 只画了指定的页，其余页的预览图保留原样，没有拼总览图")
+        return
     from render import contact_sheet
     contact_sheet(files, work / "out" / "sheet.png", a.cols)
     print("sheet:", work / "out" / "sheet.png")
